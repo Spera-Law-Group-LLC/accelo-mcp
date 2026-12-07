@@ -179,6 +179,35 @@ async function consent(response, action = 'approve') {
   return { consentId: match[1], response: submitted };
 }
 
+async function interstitialUrl(response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('location'), null);
+  assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('content-security-policy'), "default-src 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'");
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  const html = await response.text();
+  assert.doesNotMatch(html, /<script\b/i);
+  const refresh = html.match(/<meta http-equiv="refresh" content="0; url=([^"]+)">/);
+  const link = html.match(/<a href="([^"]+)">continue to Accelo<\/a>/);
+  assert.ok(refresh, 'interstitial includes a meta refresh');
+  assert.ok(link, 'interstitial includes a visible fallback link');
+  assert.equal(link[1], refresh[1]);
+  return new URL(refresh[1].replace(/&amp;/g, '&'));
+}
+
+async function assertConsentRejection(response) {
+  assert.equal(response.status, 400);
+  assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const html = await response.text();
+  assert.match(html, /already been used or has timed out/);
+  assert.match(html, /Close this tab, go back to SperaGPT, and click Connect next to Accelo again/);
+  assert.doesNotMatch(html, /<script\b/i);
+}
+
 function token(body) {
   return fetch(`${baseUrl}/token`, {
     method: 'POST',
@@ -894,9 +923,8 @@ test('consent approval is single-use and only then creates auth state for the Ac
   assert.equal(lastUsed(), null);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM auth_state').get().count, 0);
   const { consentId, response: approved } = await consent(authorization);
-  assert.equal(approved.status, 302);
   assert.equal(lastUsed(), null);
-  const acceloUrl = new URL(approved.headers.get('location'));
+  const acceloUrl = await interstitialUrl(approved);
   assert.equal(acceloUrl.origin, `http://127.0.0.1:${upstream.address().port}`);
   const state = acceloUrl.searchParams.get('state');
   const row = db.prepare('SELECT * FROM auth_state WHERE state = ?').get(state);
@@ -905,12 +933,17 @@ test('consent approval is single-use and only then creates auth state for the Ac
   assert.equal(row.code_challenge_method, 'S256');
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM consent_requests').get().count, 0);
   await waitForOutput('[authorize] consent granted for redirect host: client.example');
-  assert.equal((await fetch(`${baseUrl}/authorize/consent`, {
+  const logStart = output.length;
+  const replay = await fetch(`${baseUrl}/authorize/consent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ consent_id: consentId, action: 'approve' }),
     redirect: 'manual',
-  })).status, 400);
+  });
+  await assertConsentRejection(replay);
+  await waitForOutput('[authorize] level=warn consent rejected reason=consumed', logStart);
+  assert.match(output.slice(logStart), /^\S+ \[authorize\] level=warn consent rejected reason=consumed\r?\n$/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM auth_state').get().count, 1);
 });
 
 test('consent denial redirects with access_denied and never creates auth state', async () => {
@@ -931,12 +964,15 @@ test('expired consent requests cannot create auth state', async () => {
   const html = await authorization.text();
   const consentId = html.match(/name="consent_id" value="([A-Za-z0-9_-]+)"/)[1];
   db.prepare('UPDATE consent_requests SET created_at = ? WHERE consent_id = ?').run(Date.now() - 600001, consentId);
+  const logStart = output.length;
   const response = await fetch(`${baseUrl}/authorize/consent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ consent_id: consentId, action: 'approve' }),
   });
-  assert.equal(response.status, 400);
+  await assertConsentRejection(response);
+  await waitForOutput('[authorize] level=warn consent rejected reason=expired', logStart);
+  assert.match(output.slice(logStart), /^\S+ \[authorize\] level=warn consent rejected reason=expired\r?\n$/);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM auth_state').get().count, 0);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM consent_requests').get().count, 0);
 });
@@ -1034,8 +1070,7 @@ test('registered confidential client completes PKCE authorization, callback, red
   assert.equal(authorization.status, 200);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM auth_state').get().count, 0);
   const { response: approved } = await consent(authorization);
-  assert.equal(approved.status, 302);
-  const state = new URL(approved.headers.get('location')).searchParams.get('state');
+  const state = (await interstitialUrl(approved)).searchParams.get('state');
   const callback = await fetch(`${baseUrl}/oauth/callback?${new URLSearchParams({ state, code: 'mock-accelo-code' })}`, {
     redirect: 'manual',
   });

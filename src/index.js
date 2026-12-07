@@ -171,6 +171,16 @@ function setConsentHeaders(res, redirectOrigin) {
   });
 }
 
+function setInterstitialHeaders(res) {
+  res.set({
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; form-action 'none'; frame-ancestors 'none'; style-src 'unsafe-inline'",
+    'Referrer-Policy': 'no-referrer',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+  });
+}
+
 function buildAcceloAuthorizationUrl(state) {
   const url = new URL(`${config.acceloOAuthUrl}/authorize`);
   url.searchParams.set('response_type', 'code');
@@ -238,7 +248,16 @@ app.post('/authorize/consent', authorizeLimiter, (req, res) => {
   });
   const pending = consumeConsentRequest(consentId);
   if (!pending || pending.created_at <= now() - 600000) {
-    return res.status(400).send('invalid or expired consent request');
+    log(`[authorize] level=warn consent rejected reason=${pending ? 'expired' : 'consumed'}`);
+    setInterstitialHeaders(res);
+    return res.status(400).type('html').send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign-in link expired</title></head>
+<body><main>
+  <h1>Sign-in link unavailable</h1>
+  <p>This sign-in link has already been used or has timed out. Close this tab, go back to SperaGPT, and click Connect next to Accelo again.</p>
+</main></body>
+</html>`);
   }
 
   const client = db.prepare('SELECT * FROM clients WHERE client_id = ?').get(pending.client_id);
@@ -269,7 +288,15 @@ app.post('/authorize/consent', authorizeLimiter, (req, res) => {
     pending.code_challenge, pending.code_challenge_method || 'S256', now(),
   );
   log('[authorize] consent granted for redirect host:', redirect.host);
-  res.redirect(buildAcceloAuthorizationUrl(ourState));
+  const acceloUrl = escapeHtml(buildAcceloAuthorizationUrl(ourState));
+  setInterstitialHeaders(res);
+  res.status(200).type('html').send(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="0; url=${acceloUrl}"><title>Continue to Accelo</title></head>
+<body><main>
+  <p>Continuing to Accelo. If you are not redirected, <a href="${acceloUrl}">continue to Accelo</a>.</p>
+</main></body>
+</html>`);
 });
 
 // ---- Accelo redirects back here after the user consents ----
